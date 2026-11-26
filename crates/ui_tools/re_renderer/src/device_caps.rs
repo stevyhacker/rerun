@@ -134,7 +134,7 @@ impl DeviceCapabilityTier {
     }
 }
 
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum InsufficientDeviceCapabilities {
     #[error(
         "Adapter does not support the minimum shader model required. Supported is {actual:?} but required is {required:?}."
@@ -214,46 +214,56 @@ impl DeviceCaps {
         }
     }
 
+    /// Picks and validates the highest possible tier for a given adapter without logging warnings.
+    fn check_adapter_capabilities(
+        adapter: &wgpu::Adapter,
+    ) -> Result<Self, InsufficientDeviceCapabilities> {
+        let caps = Self::from_adapter_without_validation(adapter);
+        let downlevel_caps = adapter.get_downlevel_capabilities();
+        caps.tier
+            .check_required_downlevel_capabilities(&downlevel_caps)?;
+
+        if caps.tier == DeviceCapabilityTier::Limited
+            // Check texture format support. If `WEBGPU_TEXTURE_FORMAT_SUPPORT` is enabled, we're generally fine.
+            // This is an implicit requirement for the WebGPU tier and above.
+            && !downlevel_caps
+                .flags
+                .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT)
+        {
+            // Otherwise, make sure some basic formats are supported for drawing.
+            // This is far from an exhaustive list, but it's a good sanity check for formats that may be missing.
+            let formats_required_for_drawing = [
+                crate::ViewBuilder::MAIN_TARGET_COLOR_FORMAT,
+                // R32f has previously observed being missing on old OpenGL drivers and was fixed by updating the driver.
+                // https://github.com/rerun-io/rerun/issues/8466
+                // We use this as a fallback when depth readback is not support, but making this a general requirement
+                // seems wise as this is a great litmus test for potato drivers.
+                wgpu::TextureFormat::R32Float,
+                // The picking layer format is an integer texture. Might be slightly more challenging for some backends.
+                crate::PickingLayerProcessor::PICKING_LAYER_FORMAT,
+            ];
+
+            for format in formats_required_for_drawing {
+                if !adapter
+                    .get_texture_format_features(format)
+                    .allowed_usages
+                    .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                {
+                    return Err(InsufficientDeviceCapabilities::CantDrawToTexture { format });
+                }
+            }
+        }
+
+        Ok(caps)
+    }
+
     /// Picks the highest possible tier for a given adapter.
     ///
     /// Note that it is always possible to pick a lower tier!
     pub fn from_adapter(adapter: &wgpu::Adapter) -> Result<Self, InsufficientDeviceCapabilities> {
-        let caps = Self::from_adapter_without_validation(adapter);
-        caps.tier
-            .check_required_downlevel_capabilities(&adapter.get_downlevel_capabilities())?;
+        let caps = Self::check_adapter_capabilities(adapter)?;
 
         if caps.tier == DeviceCapabilityTier::Limited {
-            // Check texture format support. If `WEBGPU_TEXTURE_FORMAT_SUPPORT` is enabled, we're generally fine.
-            // This is an implicit requirement for the WebGPU tier and above.
-            if !adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT)
-            {
-                // Otherwise, make sure some basic formats are supported for drawing.
-                // This is far from an exhaustive list, but it's a good sanity check for formats that may be missing.
-                let formats_required_for_drawing = [
-                    crate::ViewBuilder::MAIN_TARGET_COLOR_FORMAT,
-                    // R32f has previously observed being missing on old OpenGL drivers and was fixed by updating the driver.
-                    // https://github.com/rerun-io/rerun/issues/8466
-                    // We use this as a fallback when depth readback is not support, but making this a general requirement
-                    // seems wise as this is a great litmus test for potato drivers.
-                    wgpu::TextureFormat::R32Float,
-                    // The picking layer format is an integer texture. Might be slightly more challenging for some backends.
-                    crate::PickingLayerProcessor::PICKING_LAYER_FORMAT,
-                ];
-
-                for format in formats_required_for_drawing {
-                    if !adapter
-                        .get_texture_format_features(format)
-                        .allowed_usages
-                        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-                    {
-                        return Err(InsufficientDeviceCapabilities::CantDrawToTexture { format });
-                    }
-                }
-            }
-
             // Alright, this should still basically work.
             // This is really old though, so if we're not doing WebGL where this is kinda expected, let's issue a warning
             // in order to let the user know that they might be in trouble.
@@ -430,6 +440,101 @@ pub async fn select_testing_adapter(instance: &wgpu::Instance) -> wgpu::Adapter 
     adapter
 }
 
+/// Why a graphics adapter was skipped during [`select_adapter`].
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
+pub enum AdapterRejectionReason {
+    /// The adapter's name did not match the requested substring filter.
+    #[error("name does not match filter {filter:?}")]
+    NameFilterMismatch {
+        /// Case-insensitive substring that the adapter name had to contain.
+        filter: String,
+    },
+
+    /// The adapter cannot present to the target window surface.
+    #[error("not compatible with the window's render surface")]
+    IncompatibleWithSurface,
+
+    /// The adapter does not meet `re_renderer`'s minimum capability requirements.
+    #[error("{0}")]
+    InsufficientCapabilities(#[from] InsufficientDeviceCapabilities),
+}
+
+/// Evaluation outcome for a single enumerated graphics adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdapterSelectionStatus {
+    /// This adapter was chosen.
+    Selected,
+
+    /// This adapter was viable, but another adapter ranked higher.
+    NotSelectedLowerPriority,
+
+    /// This adapter could not be used.
+    Rejected(AdapterRejectionReason),
+}
+
+/// One enumerated graphics adapter together with why it was chosen or skipped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvaluatedAdapter {
+    /// Metadata reported by `wgpu` for this adapter.
+    pub info: wgpu::AdapterInfo,
+
+    /// Outcome of evaluating this adapter during selection.
+    pub status: AdapterSelectionStatus,
+}
+
+/// Structured summary of all enumerated graphics adapters and the selection decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterSelectionReport {
+    /// The backends that were queried when enumerating adapters.
+    pub enabled_backends: wgpu::Backends,
+
+    /// Optional case-insensitive substring filter applied to adapter names.
+    pub adapter_name_filter: Option<String>,
+
+    /// Every enumerated adapter and its selection outcome.
+    ///
+    /// Ordered with the selected adapter first (if any), followed by lower-priority viable
+    /// adapters in priority order, followed by rejected adapters.
+    pub adapters: Vec<EvaluatedAdapter>,
+}
+
+impl std::fmt::Display for AdapterSelectionReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Evaluated {} graphics {} (enabled backends: {:?}",
+            self.adapters.len(),
+            if self.adapters.len() == 1 {
+                "adapter"
+            } else {
+                "adapters"
+            },
+            self.enabled_backends,
+        )?;
+        if let Some(filter) = &self.adapter_name_filter {
+            write!(f, ", name filter: {filter:?}")?;
+        }
+        write!(f, "):")?;
+
+        for entry in &self.adapters {
+            let summary = crate::adapter_info_summary(&entry.info);
+            match &entry.status {
+                AdapterSelectionStatus::Selected => {
+                    write!(f, "\n* [picked] {summary}")?;
+                }
+                AdapterSelectionStatus::NotSelectedLowerPriority => {
+                    write!(f, "\n* [viable, lower priority] {summary}")?;
+                }
+                AdapterSelectionStatus::Rejected(reason) => {
+                    write!(f, "\n* [skipped: {reason}] {summary}")?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Why [`select_adapter`] found no usable graphics adapter.
 #[derive(thiserror::Error, Debug)]
 pub enum SelectAdapterError {
@@ -442,70 +547,183 @@ pub enum SelectAdapterError {
         enabled_backends: wgpu::Backends,
     },
 
-    /// No adapter can present to the given surface.
-    #[error("No graphics adapter was found that is compatible with the surface.")]
-    NoSurfaceCompatibleAdapter,
+    /// At least one adapter was enumerated, but none met all requirements.
+    #[error("No suitable graphics adapter was found.\n{report}")]
+    NoSuitableAdapter {
+        /// Details on every enumerated adapter and why each was skipped.
+        report: Box<AdapterSelectionReport>,
+    },
 }
 
-/// Tries to select an adapter.
-///
-/// This is very similar to wgpu-core's implementation of `DynInstance::enumerate_adapters`.
-pub fn select_adapter(
-    adapters: &[wgpu::Adapter],
-    enabled_backends: wgpu::Backends,
-    surface: Option<&wgpu::Surface<'_>>,
-) -> Result<wgpu::Adapter, SelectAdapterError> {
-    if adapters.is_empty() {
-        return Err(SelectAdapterError::NoAdapter { enabled_backends });
-    }
+struct AdapterCandidate {
+    info: wgpu::AdapterInfo,
+    surface_compatible: bool,
+    capabilities_result: Result<(), InsufficientDeviceCapabilities>,
+}
 
-    let mut adapters = adapters.to_vec();
-
-    // Filter out adapters that can't present to the given surface.
-    if let Some(surface) = &surface {
-        adapters.retain(|adapter| {
-            let capabilities = surface.get_capabilities(adapter);
-            if capabilities.formats.is_empty() {
-                re_log::debug!(
-                    "Adapter {:?} not compatible with the window's render surface.",
-                    adapter.get_info()
-                );
-                false
-            } else {
-                true
-            }
-        });
-        if adapters.is_empty() {
-            return Err(SelectAdapterError::NoSurfaceCompatibleAdapter);
-        }
-    }
-
-    re_log::debug!("Found the following viable graphics adapters:");
-    for adapter in &adapters {
-        re_log::debug!("* {}", crate::adapter_info_summary(&adapter.get_info()));
-    }
+fn adapter_priority(info: &wgpu::AdapterInfo) -> (u8, u8) {
+    // Prefer hardware adapters over virtual/software ones.
+    let device_type_priority = match info.device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::Other | wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Cpu => 3,
+    };
 
     // Adapters are already sorted by preferred backend by wgpu, but let's be explicit.
-    adapters.sort_by_key(|a| match a.get_info().backend {
+    let backend_priority = match info.backend {
         wgpu::Backend::Metal => 0,
         wgpu::Backend::Vulkan => 1,
         wgpu::Backend::Dx12 => 2,
         wgpu::Backend::Gl => 4,
         wgpu::Backend::BrowserWebGpu => 6,
         wgpu::Backend::Noop => 7,
-    });
+    };
 
-    // Prefer hardware adapters.
-    adapters.sort_by_key(|a| match a.get_info().device_type {
-        wgpu::DeviceType::DiscreteGpu => 0,
-        wgpu::DeviceType::IntegratedGpu => 1,
-        wgpu::DeviceType::Other | wgpu::DeviceType::VirtualGpu => 2,
-        wgpu::DeviceType::Cpu => 3,
-    });
+    (device_type_priority, backend_priority)
+}
 
-    let adapter = adapters.remove(0);
-    re_log::debug!("Picked adapter: {:?}", adapter.get_info());
+fn normalize_adapter_name_filter(filter: Option<&str>) -> Option<String> {
+    filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
 
+fn evaluate_adapter_candidates(
+    candidates: Vec<AdapterCandidate>,
+    enabled_backends: wgpu::Backends,
+    adapter_name_filter: Option<&str>,
+) -> (Option<usize>, AdapterSelectionReport) {
+    let normalized_filter = normalize_adapter_name_filter(adapter_name_filter);
+    let lowercase_filter = normalized_filter.as_deref().map(str::to_lowercase);
+
+    let mut viable: Vec<(usize, wgpu::AdapterInfo)> = Vec::new();
+    let mut rejected: Vec<EvaluatedAdapter> = Vec::new();
+
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        if let (Some(filter), Some(filter_lower)) = (&normalized_filter, &lowercase_filter)
+            && !candidate.info.name.to_lowercase().contains(filter_lower)
+        {
+            rejected.push(EvaluatedAdapter {
+                info: candidate.info,
+                status: AdapterSelectionStatus::Rejected(
+                    AdapterRejectionReason::NameFilterMismatch {
+                        filter: filter.clone(),
+                    },
+                ),
+            });
+            continue;
+        }
+
+        if !candidate.surface_compatible {
+            rejected.push(EvaluatedAdapter {
+                info: candidate.info,
+                status: AdapterSelectionStatus::Rejected(
+                    AdapterRejectionReason::IncompatibleWithSurface,
+                ),
+            });
+            continue;
+        }
+
+        if let Err(err) = candidate.capabilities_result {
+            rejected.push(EvaluatedAdapter {
+                info: candidate.info,
+                status: AdapterSelectionStatus::Rejected(
+                    AdapterRejectionReason::InsufficientCapabilities(err),
+                ),
+            });
+            continue;
+        }
+
+        viable.push((index, candidate.info));
+    }
+
+    viable.sort_by_key(|(_, info)| adapter_priority(info));
+
+    let mut evaluated = Vec::with_capacity(viable.len() + rejected.len());
+    let mut selected_index = None;
+    for (rank, (index, info)) in viable.into_iter().enumerate() {
+        let status = if rank == 0 {
+            selected_index = Some(index);
+            AdapterSelectionStatus::Selected
+        } else {
+            AdapterSelectionStatus::NotSelectedLowerPriority
+        };
+        evaluated.push(EvaluatedAdapter { info, status });
+    }
+    evaluated.extend(rejected);
+
+    let report = AdapterSelectionReport {
+        enabled_backends,
+        adapter_name_filter: normalized_filter,
+        adapters: evaluated,
+    };
+
+    (selected_index, report)
+}
+
+/// Tries to select a graphics adapter and returns a structured report describing every enumerated
+/// adapter and why it was chosen or skipped.
+///
+/// If `adapter_name_filter` is `Some` and non-empty, only adapters whose name contains it
+/// (case-insensitively) are considered viable.
+pub fn select_adapter_with_report(
+    adapters: &[wgpu::Adapter],
+    enabled_backends: wgpu::Backends,
+    surface: Option<&wgpu::Surface<'_>>,
+    adapter_name_filter: Option<&str>,
+) -> Result<(wgpu::Adapter, AdapterSelectionReport), SelectAdapterError> {
+    if adapters.is_empty() {
+        return Err(SelectAdapterError::NoAdapter { enabled_backends });
+    }
+
+    let candidates = adapters
+        .iter()
+        .map(|adapter| {
+            let surface_compatible =
+                surface.is_none_or(|surface| !surface.get_capabilities(adapter).formats.is_empty());
+            let capabilities_result = if surface_compatible {
+                DeviceCaps::check_adapter_capabilities(adapter).map(|_| ())
+            } else {
+                Ok(())
+            };
+            AdapterCandidate {
+                info: adapter.get_info(),
+                surface_compatible,
+                capabilities_result,
+            }
+        })
+        .collect();
+
+    let (selected_index, report) =
+        evaluate_adapter_candidates(candidates, enabled_backends, adapter_name_filter);
+
+    let Some(adapter) = selected_index.and_then(|idx| adapters.get(idx)).cloned() else {
+        return Err(SelectAdapterError::NoSuitableAdapter {
+            report: Box::new(report),
+        });
+    };
+
+    Ok((adapter, report))
+}
+
+/// Tries to select an adapter, logging all enumerated adapters and why skipped ones were rejected.
+///
+/// Honors `WGPU_ADAPTER_NAME` as a case-insensitive substring filter on adapter names.
+pub fn select_adapter(
+    adapters: &[wgpu::Adapter],
+    enabled_backends: wgpu::Backends,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, SelectAdapterError> {
+    let adapter_name_filter = std::env::var("WGPU_ADAPTER_NAME").ok();
+    let (adapter, report) = select_adapter_with_report(
+        adapters,
+        enabled_backends,
+        surface,
+        adapter_name_filter.as_deref(),
+    )?;
+    re_log::debug!("{report}");
     Ok(adapter)
 }
 
@@ -612,4 +830,266 @@ pub fn validate_graphics_backend_applicability(backend: wgpu::Backend) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_adapter_info(
+        name: &str,
+        device_type: wgpu::DeviceType,
+        backend: wgpu::Backend,
+    ) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.to_owned(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        }
+    }
+
+    #[test]
+    fn select_adapter_ranks_by_device_type_then_backend() {
+        let candidates = vec![
+            AdapterCandidate {
+                info: test_adapter_info("llvmpipe", wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan),
+                surface_compatible: true,
+                capabilities_result: Ok(()),
+            },
+            AdapterCandidate {
+                info: test_adapter_info(
+                    "Intel UHD",
+                    wgpu::DeviceType::IntegratedGpu,
+                    wgpu::Backend::Vulkan,
+                ),
+                surface_compatible: true,
+                capabilities_result: Ok(()),
+            },
+            AdapterCandidate {
+                info: test_adapter_info(
+                    "RTX 4090 GL",
+                    wgpu::DeviceType::DiscreteGpu,
+                    wgpu::Backend::Gl,
+                ),
+                surface_compatible: true,
+                capabilities_result: Ok(()),
+            },
+            AdapterCandidate {
+                info: test_adapter_info(
+                    "RTX 4090 Vulkan",
+                    wgpu::DeviceType::DiscreteGpu,
+                    wgpu::Backend::Vulkan,
+                ),
+                surface_compatible: true,
+                capabilities_result: Ok(()),
+            },
+        ];
+
+        let (selected, report) = evaluate_adapter_candidates(
+            candidates,
+            wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            None,
+        );
+
+        assert_eq!(selected, Some(3));
+        assert_eq!(report.adapters.len(), 4);
+        assert_eq!(report.adapters[0].info.name, "RTX 4090 Vulkan");
+        assert_eq!(report.adapters[0].status, AdapterSelectionStatus::Selected);
+        assert_eq!(report.adapters[1].info.name, "RTX 4090 GL");
+        assert_eq!(
+            report.adapters[1].status,
+            AdapterSelectionStatus::NotSelectedLowerPriority
+        );
+        assert_eq!(report.adapters[2].info.name, "Intel UHD");
+        assert_eq!(report.adapters[3].info.name, "llvmpipe");
+
+        let rendered = report.to_string();
+        assert!(rendered.contains("Evaluated 4 graphics adapters"));
+        assert!(rendered.contains("[picked]"));
+        assert!(rendered.contains("[viable, lower priority]"));
+        assert!(!rendered.ends_with('\n'));
+    }
+
+    #[test]
+    fn select_adapter_skips_incompatible_and_underpowered_adapters_with_reasons() {
+        let candidates = vec![
+            AdapterCandidate {
+                info: test_adapter_info(
+                    "NVIDIA RTX 3090",
+                    wgpu::DeviceType::DiscreteGpu,
+                    wgpu::Backend::Vulkan,
+                ),
+                surface_compatible: false,
+                capabilities_result: Ok(()),
+            },
+            AdapterCandidate {
+                info: test_adapter_info(
+                    "Old Mesa",
+                    wgpu::DeviceType::IntegratedGpu,
+                    wgpu::Backend::Gl,
+                ),
+                surface_compatible: true,
+                capabilities_result: Err(InsufficientDeviceCapabilities::CantDrawToTexture {
+                    format: wgpu::TextureFormat::R32Float,
+                }),
+            },
+            AdapterCandidate {
+                info: test_adapter_info("llvmpipe", wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan),
+                surface_compatible: true,
+                capabilities_result: Ok(()),
+            },
+        ];
+
+        let (selected, report) = evaluate_adapter_candidates(
+            candidates,
+            wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            None,
+        );
+
+        assert_eq!(selected, Some(2));
+        assert_eq!(report.adapters[0].info.name, "llvmpipe");
+        assert_eq!(report.adapters[0].status, AdapterSelectionStatus::Selected);
+        assert_eq!(
+            report.adapters[1].status,
+            AdapterSelectionStatus::Rejected(AdapterRejectionReason::IncompatibleWithSurface)
+        );
+        assert_eq!(
+            report.adapters[2].status,
+            AdapterSelectionStatus::Rejected(AdapterRejectionReason::InsufficientCapabilities(
+                InsufficientDeviceCapabilities::CantDrawToTexture {
+                    format: wgpu::TextureFormat::R32Float,
+                }
+            ))
+        );
+
+        let rendered = report.to_string();
+        assert!(rendered.contains("[skipped: not compatible with the window's render surface]"));
+        assert!(
+            rendered
+                .contains("[skipped: Adapter does not support drawing to texture format R32Float]")
+        );
+    }
+
+    #[test]
+    fn select_adapter_honors_case_insensitive_name_filter() {
+        let make_candidates = || {
+            vec![
+                AdapterCandidate {
+                    info: test_adapter_info(
+                        "NVIDIA RTX A4500",
+                        wgpu::DeviceType::DiscreteGpu,
+                        wgpu::Backend::Vulkan,
+                    ),
+                    surface_compatible: true,
+                    capabilities_result: Ok(()),
+                },
+                AdapterCandidate {
+                    info: test_adapter_info(
+                        "NVIDIA RTX A4500",
+                        wgpu::DeviceType::DiscreteGpu,
+                        wgpu::Backend::Vulkan,
+                    ),
+                    surface_compatible: true,
+                    capabilities_result: Ok(()),
+                },
+                AdapterCandidate {
+                    info: test_adapter_info(
+                        "NVIDIA GeForce RTX 3090",
+                        wgpu::DeviceType::DiscreteGpu,
+                        wgpu::Backend::Vulkan,
+                    ),
+                    surface_compatible: true,
+                    capabilities_result: Ok(()),
+                },
+            ]
+        };
+
+        let (selected, report) = evaluate_adapter_candidates(
+            make_candidates(),
+            wgpu::Backends::VULKAN,
+            Some("  rtx 3090 "),
+        );
+        assert_eq!(selected, Some(2));
+        assert_eq!(report.adapter_name_filter.as_deref(), Some("rtx 3090"));
+        assert_eq!(report.adapters[0].info.name, "NVIDIA GeForce RTX 3090");
+        assert_eq!(report.adapters[0].status, AdapterSelectionStatus::Selected);
+        assert_eq!(
+            report.adapters[1].status,
+            AdapterSelectionStatus::Rejected(AdapterRejectionReason::NameFilterMismatch {
+                filter: "rtx 3090".to_owned(),
+            })
+        );
+        assert!(report.to_string().contains("name filter: \"rtx 3090\""));
+
+        // Whitespace-only filter behaves as unset and falls back to default ranking.
+        let (selected_blank, report_blank) =
+            evaluate_adapter_candidates(make_candidates(), wgpu::Backends::VULKAN, Some("   "));
+        assert_eq!(selected_blank, Some(0));
+        assert_eq!(report_blank.adapter_name_filter, None);
+    }
+
+    #[test]
+    fn select_adapter_error_lists_all_rejected_adapters() {
+        let candidates = vec![
+            AdapterCandidate {
+                info: test_adapter_info(
+                    "NVIDIA RTX 3090",
+                    wgpu::DeviceType::DiscreteGpu,
+                    wgpu::Backend::Vulkan,
+                ),
+                surface_compatible: false,
+                capabilities_result: Ok(()),
+            },
+            AdapterCandidate {
+                info: test_adapter_info(
+                    "Old Intel",
+                    wgpu::DeviceType::IntegratedGpu,
+                    wgpu::Backend::Gl,
+                ),
+                surface_compatible: true,
+                capabilities_result: Err(InsufficientDeviceCapabilities::TooLowShaderModel {
+                    required: wgpu::ShaderModel::Sm4,
+                    actual: wgpu::ShaderModel::Sm2,
+                }),
+            },
+        ];
+
+        let (selected, report) = evaluate_adapter_candidates(
+            candidates,
+            wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            None,
+        );
+        assert_eq!(selected, None);
+
+        let err = SelectAdapterError::NoSuitableAdapter {
+            report: Box::new(report),
+        };
+        let message = err.to_string();
+        assert!(message.starts_with("No suitable graphics adapter was found.\n"));
+        assert!(message.contains("NVIDIA RTX 3090"));
+        assert!(message.contains("not compatible with the window's render surface"));
+        assert!(message.contains("Old Intel"));
+        assert!(message.contains("minimum shader model required"));
+    }
+
+    #[test]
+    fn select_adapter_empty_list_returns_no_adapter_error() {
+        let err = select_adapter_with_report(&[], wgpu::Backends::VULKAN, None, None)
+            .expect_err("empty adapter slice should return NoAdapter");
+        assert!(matches!(
+            err,
+            SelectAdapterError::NoAdapter {
+                enabled_backends
+            } if enabled_backends == wgpu::Backends::VULKAN
+        ));
+    }
 }
